@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import warp as wp
 
 from ..geometry import Gaussian, GeoType
-from . import raytrace
+from . import raytrace, sobol
 from .types import AntiAliasing, MeshData, RenderConfig, RenderState, TextureData
 
 if TYPE_CHECKING:
@@ -78,6 +78,34 @@ def pixel_params(params: PathParams, pixel: wp.int32) -> PathParams:
     result = params
     result.seed = wp.uint32(pixel) * wp.uint32(0x9E3779B1) + params.seed
     return result
+
+
+# Path samples draw their uniforms from :func:`sobol.sobol2`. Every decision of a path reads its own 2D block,
+# named by what it decides and at which vertex, so a block holds the same decision for every sample however
+# many draws came before it.
+
+_BLOCK_CAMERA = wp.constant(0)
+"""Pixel position of a sample's camera ray."""
+
+_BLOCK_FOG = wp.constant(1)
+"""Distance of the scattering point on the camera segment; ``x`` only."""
+
+_BLOCK_VERTEX = wp.constant(2)
+"""First block of the vertices: the fog's scattering point is vertex 0 and the surface at bounce ``b`` is
+vertex ``b + 1``, each with ``_SLOTS`` blocks."""
+
+_SLOTS = wp.constant(4)
+
+_SLOT_EMITTER = wp.constant(0)
+"""Which emitter, and which of a box's faces."""
+
+_SLOT_EMITTER_POINT = wp.constant(1)
+
+_SLOT_BOUNCE = wp.constant(2)
+"""Direction within the BSDF lobe."""
+
+_SLOT_LOBE = wp.constant(3)
+"""Which lobe in ``x``, Russian roulette in ``y``."""
 
 
 @wp.func
@@ -417,22 +445,22 @@ def create_path_radiance_function(
         bounce = wp.int32(0)
         albedo_sum = wp.vec3f(0.0)  # of the samples' camera ray hits
         hits = wp.int32(0)  # samples whose camera ray hit
-        pixel_u = wp.float32(0.0)
-        pixel_v = wp.float32(0.0)
         if wp.static(jitter):
             total = wp.vec3f(0.0)
             bounce = wp.int32(-1)  # the camera ray is next
-            # The samples' pixel positions follow the R2 sequence from a random start, so few samples
-            # still cover the pixel evenly.
-            pixel_rng = wp.rand_init(wp.int32(params.seed), -1)
-            pixel_u = wp.randf(pixel_rng)
-            pixel_v = wp.randf(pixel_rng)
         direct = wp.vec3f(0.0)
         if wp.static(split):
             direct = total
         sample = wp.int32(0)
         step = wp.int32(0)  # the vertex's next ray: lights, then one emitter, then the bounce
-        rng = wp.rand_init(wp.int32(params.seed), 0)
+        key = sobol.hash32(params.seed)
+        # One less than the samples rounded up to a power of two.
+        mask = wp.uint32(samples - 1)
+        mask |= mask >> wp.uint32(1)
+        mask |= mask >> wp.uint32(2)
+        mask |= mask >> wp.uint32(4)
+        mask |= mask >> wp.uint32(8)
+        mask |= mask >> wp.uint32(16)
         point = first_point
         n = first_n
         wo = first_wo
@@ -444,7 +472,8 @@ def create_path_radiance_function(
         in_fog = wp.bool(wp.static(fog))
         if wp.static(fog):
             # Single scattering on the camera segment, at a distance drawn in proportion to transmittance.
-            point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
+            u = sobol.sobol2(key, _BLOCK_FOG, 0, mask)[0]
+            point = ray_origin - first_wo * (-wp.log(1.0 - u * (1.0 - clear)) / params.fog_density)
             throughput = wp.vec3f(1.0 - clear)
         while sample < samples:
             origin = point + n * wp.static(_RAY_OFFSET)
@@ -457,14 +486,15 @@ def create_path_radiance_function(
             kind = wp.int32(0)  # 0: no ray yet, 1: shadow, 2: bounce or camera ray
             if wp.static(jitter):
                 if bounce < 0:
-                    u = pixel_u + float(sample) * 0.7548776662
-                    v = pixel_v + float(sample) * 0.5698402910
+                    pixel = sobol.sobol2(key, _BLOCK_CAMERA, sample, mask)
                     kind = 2
                     origin = ray_origin
-                    direction = wp.normalize(
-                        ray_direction + pixel_dx * (u - wp.floor(u) - 0.5) + pixel_dy * (v - wp.floor(v) - 0.5)
-                    )
+                    direction = wp.normalize(ray_direction + pixel_dx * (pixel[0] - 0.5) + pixel_dy * (pixel[1] - 0.5))
                     max_distance = wp.static(config.max_distance)
+            vertex_block = _BLOCK_VERTEX + _SLOTS * (bounce + 1)
+            if wp.static(fog):
+                if in_fog:
+                    vertex_block = _BLOCK_VERTEX
             while kind == 0 and step <= light_count + 1:
                 if step < light_count:
                     if wp.static(jitter):
@@ -500,7 +530,9 @@ def create_path_radiance_function(
                                         direct = direct + light
                 elif step == light_count:
                     if emitter_count > 0:
-                        pick = wp.min(wp.int32(wp.randf(rng) * float(emitter_count)), emitter_count - 1)
+                        choice = sobol.sobol2(key, vertex_block + _SLOT_EMITTER, sample, mask)
+                        on_emitter = sobol.sobol2(key, vertex_block + _SLOT_EMITTER_POINT, sample, mask)
+                        pick = wp.min(wp.int32(choice[0] * float(emitter_count)), emitter_count - 1)
                         si = path_scene.emitter_shapes[emitter_start + pick]
                         # Sampling from the shadow ray's origin makes the ray end exactly on the sampled point.
                         to_light, distance, light_pdf = emitter_sample(
@@ -508,9 +540,9 @@ def create_path_radiance_function(
                             shape_sizes[si],
                             shape_transforms[si],
                             origin,
-                            wp.randf(rng),
-                            wp.randf(rng),
-                            wp.randf(rng),
+                            choice[1],
+                            on_emitter[0],
+                            on_emitter[1],
                         )
                         if light_pdf > 0.0:
                             light_pdf = light_pdf / float(emitter_count)
@@ -530,7 +562,9 @@ def create_path_radiance_function(
                                 max_distance = wp.max(distance * (1.0 - 1.0e-4) - 1.0e-4, 1.0e-4)
                                 pending = _limit(wp.cw_mul(throughput, light), bounce >= 1, params.max_indirect)
                 elif not in_fog:
-                    wi = bsdf_sample(n, wo, roughness, metallic, wp.randf(rng), wp.randf(rng), wp.randf(rng))
+                    lobe = sobol.sobol2(key, vertex_block + _SLOT_LOBE, sample, mask)
+                    within = sobol.sobol2(key, vertex_block + _SLOT_BOUNCE, sample, mask)
+                    wi = bsdf_sample(n, wo, roughness, metallic, lobe[0], within[0], within[1])
                     f_cos, pdf = bsdf_eval(n, wo, wi, albedo, roughness, metallic)
                     if pdf > 1.0e-8:
                         throughput = wp.cw_mul(throughput, f_cos / pdf)
@@ -540,7 +574,7 @@ def create_path_radiance_function(
                         if bounce >= 1:
                             keep = wp.clamp(wp.max(throughput[0], wp.max(throughput[1], throughput[2])), 0.05, 1.0)
                             throughput = throughput / keep
-                        if keep >= 1.0 or wp.randf(rng) < keep:
+                        if keep >= 1.0 or lobe[1] < keep:
                             kind = 2
                             direction = wi
                             max_distance = wp.static(config.max_distance)
@@ -681,7 +715,6 @@ def create_path_radiance_function(
                 if wp.static(jitter):
                     bounce = -1
                 step = 0
-                rng = wp.rand_init(wp.int32(params.seed), sample)
                 point = first_point
                 n = first_n
                 wo = first_wo
@@ -692,7 +725,8 @@ def create_path_radiance_function(
                 bsdf_pdf = 0.0
                 if wp.static(fog):
                     in_fog = True
-                    point = ray_origin - first_wo * (-wp.log(1.0 - wp.randf(rng) * (1.0 - clear)) / params.fog_density)
+                    u = sobol.sobol2(key, _BLOCK_FOG, sample, mask)[0]
+                    point = ray_origin - first_wo * (-wp.log(1.0 - u * (1.0 - clear)) / params.fog_density)
                     throughput = wp.vec3f(1.0 - clear)
         # Without jitter, the mean albedo and coverage are unused.
         return (
